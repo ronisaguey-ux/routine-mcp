@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	defaultTimeoutMS  = 120_000
-	hardMaxTimeoutMS  = 900_000
-	foregroundMaxMS   = 120_000
-	headBytes         = 8 * 1024
-	tailBytes         = 8 * 1024
-	timeoutExitCode   = 124
+	defaultTimeoutMS = 120_000
+	hardMaxTimeoutMS = 900_000
+	foregroundMaxMS  = 120_000
+	headBytes        = 8 * 1024
+	tailBytes        = 8 * 1024
+	timeoutExitCode  = 124
 )
 
 type runResult struct {
