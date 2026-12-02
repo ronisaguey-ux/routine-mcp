@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+/go/routine-mcp
+/go/bin/
