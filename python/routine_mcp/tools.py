@@ -140,16 +140,50 @@ STATIC_TOOLS: list[dict] = [
         "description": "Publish pending routines and groups to the tool list. Call this after a compaction (or with force=true) to unfreeze the snapshot and emit notifications/tools/list_changed.",
         "inputSchema": {"type": "object", "properties": {"force": {"type": "boolean"}}},
     },
+    {
+        "name": "search_routines",
+        "description": "Search the arsenal by text across private, global, or both scopes. Two searches exist by design: private is this agent's own routines and nobody else sees them, global is the shared arsenal every agent reads and runs. Returns group/name/scope/description matches, newest-agnostic.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "substring to match in group, name or description"},
+                "scope": {"type": "string", "enum": ["all", "private", "global"], "description": "default all"},
+                "limit": {"type": "integer", "description": "default 30"},
+            },
+            "required": ["query"],
+        },
+    },
 ]
+
+
+# Every scope-aware tool carries the same two-scope contract.
+SCOPE_PROP = {
+    "type": "string",
+    "enum": ["private", "global"],
+    "description": "private = only this agent can see or run it (default); global = shared arsenal every agent sees",
+}
+LOOKUP_SCOPE_PROP = {
+    "type": "string",
+    "enum": ["auto", "private", "global", "all"],
+    "description": "lookup scope; default auto (private first, then global)",
+}
+_WRITE_TOOLS = ("register_routine", "update_routine", "delete_routine", "delete_group")
+_LOOKUP_TOOLS = ("run_routine", "inspect_routine", "list_routines")
+for _tool in STATIC_TOOLS:
+    if _tool["name"] in _WRITE_TOOLS:
+        _tool["inputSchema"]["properties"]["scope"] = SCOPE_PROP
+    elif _tool["name"] in _LOOKUP_TOOLS:
+        _tool["inputSchema"]["properties"]["scope"] = LOOKUP_SCOPE_PROP
 
 
 # ── tool list ────────────────────────────────────────────────────────────────
 
 def _title_entries() -> list[dict]:
     out = []
-    for group in registry.frozen_groups():
-        if not registry.group_path(group).is_dir():
-            continue
+    seen = set()
+    # Global groups are advertised live: the owner wants every agent to see a shared
+    # routine the moment it exists, not one compaction later.
+    for group in sorted(set(registry.live_groups("global")) | set(registry.deleted_groups("global"))):
         deleted = registry.is_deleted(group)
         routines = registry.list_routines(group)
         state = "DELETED — every call answers 'title deleted'" if deleted else f"{len(routines)} routine(s)"
@@ -157,6 +191,25 @@ def _title_entries() -> list[dict]:
             {
                 "name": f"{TITLE_PREFIX}{group}",
                 "description": f"Routine group '{group}' ({state}). Call with no arguments to list its routines and their descriptions; call with name+args to run one.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Routine to run; omit to list the group"},
+                        "args": {"type": "object"},
+                    },
+                },
+            }
+        )
+        seen.add(group)
+    # Private groups are this agent's own and are advertised live: nobody else sees them.
+    for group in registry.live_groups("private"):
+        if group in seen:
+            continue
+        routines = registry.list_routines(group, scope="private")
+        out.append(
+            {
+                "name": f"{TITLE_PREFIX}{group}",
+                "description": f"Private routine group '{group}' ({len(routines)} routine(s), only this agent). Call with no arguments to list it, or name+args to run one.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -185,28 +238,35 @@ def call_tool(name: str, args: dict) -> Any:
     args = args or {}
     if name.startswith(TITLE_PREFIX):
         group = name[len(TITLE_PREFIX):]
-        if registry.is_deleted(group):
+        scopes = registry.scopes_with_group(group)
+        if not scopes:
+            raise RoutineError(f"no such group: {group}")
+        scope = scopes[0]
+        if registry.is_deleted(group, scope):
             raise RoutineError(
                 f"title deleted: group {group!r} was deleted at the owner's request and will disappear from the list at the next compaction"
             )
         if not args.get("name"):
-            rows = registry.list_routines(group)
+            rows = registry.list_routines(group, scope=scope)
             return {
                 "group": group,
+                "scope": scope,
                 "routines": [
                     {"name": m["name"], "description": m.get("description", ""), "status": m.get("status"), "version": m.get("version", 1)}
                     for m in rows
                 ],
                 "frozen": group in registry.frozen_groups(),
             }
-        man = registry.load_manifest(group, args["name"])
+        man = registry.load_manifest(group, args["name"], scope)
         return _run(man, args.get("args") or {})
 
     if name == "run_routine":
         _require(args, "group", "name")
-        if registry.is_deleted(args["group"]):
+        scope_arg = args.get("scope") or "auto"
+        man = registry.load_manifest(args["group"], args["name"], scope_arg)
+        if registry.is_deleted(args["group"], man.get("scope", "global")):
             raise RoutineError(f"title deleted: group {args['group']!r} was deleted and no longer runs")
-        return _run(registry.load_manifest(args["group"], args["name"]), args.get("args") or {})
+        return _run(man, args.get("args") or {})
 
     if name == "register_routine":
         return _register(args)
@@ -216,37 +276,64 @@ def call_tool(name: str, args: dict) -> Any:
         return _delete_routine(args)
     if name == "delete_group":
         _require(args, "group", "reason")
-        return registry.delete_group(args["group"], args["reason"])
+        return registry.delete_group(args["group"], args["reason"], args.get("scope") or "private")
     if name == "list_routines":
         group = args.get("group")
-        groups = [group] if group else sorted(set(registry.live_groups()) | set(registry.deleted_groups()))
+        scope_arg = args.get("scope") or "all"
+        scopes = ["private", "global"] if scope_arg in ("all", "auto") else [scope_arg]
         rows = []
-        for g in groups:
-            for m in registry.list_routines(g, include_deleted=True):
-                rows.append(
-                    {
-                        "group": g,
-                        "name": m["name"],
-                        "status": m.get("status"),
-                        "version": m.get("version", 1),
-                        "pending_sync": bool(m.get("pending_sync")),
-                        "calls": (m.get("stats") or {}).get("calls", 0),
-                        "description": m.get("description", ""),
-                        "title_deleted": registry.is_deleted(g),
-                    }
-                )
+        for scope in scopes:
+            groups = [group] if group else sorted(set(registry.live_groups(scope)) | set(registry.deleted_groups(scope)))
+            for g in groups:
+                for m in registry.list_routines(g, include_deleted=True, scope=scope):
+                    rows.append(
+                        {
+                            "group": g,
+                            "name": m["name"],
+                            "scope": scope,
+                            "status": m.get("status"),
+                            "version": m.get("version", 1),
+                            "pending_sync": bool(m.get("pending_sync")),
+                            "calls": (m.get("stats") or {}).get("calls", 0),
+                            "description": m.get("description", ""),
+                            "title_deleted": registry.is_deleted(g, scope),
+                        }
+                    )
         return {"count": len(rows), "routines": rows}
+    if name == "search_routines":
+        _require(args, "query")
+        q = str(args["query"]).lower()
+        scope_arg = args.get("scope") or "all"
+        scopes = ["private", "global"] if scope_arg in ("all", "auto") else [scope_arg]
+        limit = int(args.get("limit") or 30)
+        hits = []
+        for scope in scopes:
+            for g in sorted(set(registry.live_groups(scope)) | set(registry.deleted_groups(scope))):
+                for m in registry.list_routines(g, include_deleted=True, scope=scope):
+                    blob = " ".join([g, m.get("name", ""), m.get("description", "")]).lower()
+                    if q in blob:
+                        hits.append(
+                            {
+                                "group": g,
+                                "name": m["name"],
+                                "scope": scope,
+                                "status": m.get("status"),
+                                "calls": (m.get("stats") or {}).get("calls", 0),
+                                "description": m.get("description", ""),
+                            }
+                        )
+        return {"query": args["query"], "scope": scope_arg, "count": len(hits), "matches": hits[:limit]}
     if name == "inspect_routine":
         _require(args, "group", "name")
-        man = registry.load_manifest(args["group"], args["name"])
-        base = registry.group_path(args["group"])
+        man = registry.load_manifest(args["group"], args["name"], args.get("scope") or "auto")
+        base = registry.group_path(args["group"], man.get("scope", "global"))
         sources = {}
         for f in man.get("files") or []:
             try:
                 sources[f["path"]] = (base / f["path"]).read_text(encoding="utf-8")
             except OSError as exc:
                 sources[f["path"]] = f"<unreadable: {exc}>"
-        return {"manifest": man, "sources": sources, "title_deleted": registry.is_deleted(args["group"])}
+        return {"manifest": man, "sources": sources, "title_deleted": registry.is_deleted(args["group"], man.get("scope", "global"))}
     if name == "routine_stats":
         return registry.stats()
     if name == "routine_job":
@@ -279,18 +366,22 @@ def _verify(man: dict, verify_args: dict | None) -> dict:
 
 def _register(args: dict) -> dict:
     _require(args, "group", "name", "description", "runtime", "files", "entrypoint")
+    scope = args.get("scope") or "private"
+    util.scope_root(scope)  # validates private|global
     group = util.check_slug(args["group"], "group")
     name = util.check_slug(args["name"], "routine name")
     description = util.check_description(args["description"])
     util.check_runtime(args["runtime"])
-    if registry.is_deleted(group):
-        raise RoutineError(f"title deleted: group {group!r} was deleted; use another slug")
-    if registry.manifest_path(group, name).exists():
-        raise RoutineError(f"{group}/{name} already exists — use update_routine (it archives the old version)")
-    files = registry.write_files(group, args["files"], util.check_rel_path(args["entrypoint"]))
+    if registry.is_deleted(group, scope):
+        raise RoutineError(f"title deleted: group {group!r} was deleted in {scope}; use another slug")
+    if registry.manifest_path(group, name, scope).exists():
+        raise RoutineError(f"{group}/{name} already exists in {scope} — use update_routine (it archives the old version)")
+    files = registry.write_files(group, args["files"], util.check_rel_path(args["entrypoint"]), scope)
     man = {
         "name": name,
         "group": group,
+        "scope": scope,
+        "owner": util.agent_name() if scope == "private" else "shared",
         "description": description,
         "runtime": args["runtime"],
         "entrypoint": args["entrypoint"],
@@ -304,19 +395,21 @@ def _register(args: dict) -> dict:
         "stats": {"calls": 0, "failures": 0},
     }
     registry.save_manifest(man)
-    registry.mark_pending()
+    if scope == "global":
+        registry.mark_pending()
     check = _verify(man, args.get("verify_args") if "verify_args" in args else None)
     man["status"] = registry.STATUS_ACTIVE if check.get("verified") else registry.STATUS_DRAFT
     registry.save_manifest(man)
     out = {
         "group": group,
         "name": name,
+        "scope": scope,
         "version": 1,
         "status": man["status"],
         "verify": check,
         "callable_now_via": "run_routine",
-        "advertised_after": "next compaction (sync_compactor)",
-        "title_pending": group not in registry.frozen_groups(),
+        "advertised_after": "next compaction (sync_compactor)" if scope == "global" else "immediately (private title is live)",
+        "title_pending": scope == "global" and group not in registry.frozen_groups(),
     }
     warn = util.description_warning(description)
     if warn:
@@ -328,10 +421,11 @@ def _update(args: dict) -> dict:
     _require(args, "group", "name", "reason")
     group = util.check_slug(args["group"], "group")
     name = util.check_slug(args["name"], "routine name")
-    man = registry.load_manifest(group, name)
+    man = registry.load_manifest(group, name, args.get("scope") or "auto")
     registry.archive(man, args["reason"])
+    scope = man.get("scope", "global")
     if args.get("files"):
-        man["files"] = registry.write_files(group, args["files"], util.check_rel_path(args.get("entrypoint") or man["entrypoint"]))
+        man["files"] = registry.write_files(group, args["files"], util.check_rel_path(args.get("entrypoint") or man["entrypoint"]), scope)
         man["entrypoint"] = args.get("entrypoint") or man["entrypoint"]
     elif args.get("entrypoint"):
         raise RoutineError("entrypoint cannot change without its files")
@@ -347,24 +441,27 @@ def _update(args: dict) -> dict:
     man["version"] = int(man.get("version", 1)) + 1
     man["pending_sync"] = True
     registry.save_manifest(man)
-    registry.mark_pending()
+    if scope == "global":
+        registry.mark_pending()
     check = _verify(man, args.get("verify_args") if "verify_args" in args else None)
     man["status"] = registry.STATUS_ACTIVE if check.get("verified") else registry.STATUS_DRAFT
     registry.save_manifest(man)
-    return {"group": group, "name": name, "version": man["version"], "status": man["status"], "verify": check, "reason": args["reason"]}
+    return {"group": group, "name": name, "scope": scope, "version": man["version"], "status": man["status"], "verify": check, "reason": args["reason"]}
 
 
 def _delete_routine(args: dict) -> dict:
     _require(args, "group", "name", "reason")
     group = util.check_slug(args["group"], "group")
     name = util.check_slug(args["name"], "routine name")
-    man = registry.load_manifest(group, name)
+    man = registry.load_manifest(group, name, args.get("scope") or "auto")
+    scope = man.get("scope", "global")
     registry.archive(man, args["reason"])
     man["status"] = registry.STATUS_DELETED
     man["deleted_at"] = util.now_iso()
     man["pending_sync"] = True
     registry.save_manifest(man)
-    registry.mark_pending()
-    return {"group": group, "name": name, "status": registry.STATUS_DELETED, "reason": args["reason"]}
+    if scope == "global":
+        registry.mark_pending()
+    return {"group": group, "name": name, "scope": scope, "status": registry.STATUS_DELETED, "reason": args["reason"]}
 
 
