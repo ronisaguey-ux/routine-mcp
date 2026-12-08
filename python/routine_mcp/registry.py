@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import sys
 from pathlib import Path
+from typing import Any
 
 from . import util
 from .util import RoutineError
@@ -178,6 +180,22 @@ def write_ledger(row: dict, scope: str = "global") -> None:
     util.append_jsonl(util.ledger_path(_root(scope)), row)
 
 
+def log_event(event: str, group: str, name: str, scope: str = "global", **fields: Any) -> None:
+    """One row per interaction with the arsenal: register, update, delete, run, verify.
+
+    Executions used to be the only thing in the ledger, which made "who changed this routine
+    and why" unanswerable from the audit. Every mutation now writes the same shape, so a
+    single grep answers both questions. Never let a logging failure fail the mutation it
+    describes: the change already happened.
+    """
+    try:
+        row: dict = {"ts": util.now_iso(), "event": event, "group": group, "name": name}
+        row.update({k: v for k, v in fields.items() if v is not None})
+        write_ledger(row, scope)
+    except Exception:  # noqa: BLE001 - telemetry must never break the caller
+        pass
+
+
 def archive(man: dict, reason: str) -> Path:
     """Every update keeps the previous version: a working tool is never overwritten silently."""
     scope = man.get("scope", "global")
@@ -194,6 +212,46 @@ def archive(man: dict, reason: str) -> Path:
     return dest
 
 
+def _check_stdlib_shadow(rel: str) -> None:
+    """Refuse a python script whose name would shadow a stdlib module.
+
+    The interpreter puts the script's own directory first on sys.path, so a
+    routine shipped as json.py makes `import json` load the routine itself and
+    every run dies with "partially initialized module". One owner lost an hour
+    to exactly that (2026-12-08), so it is a write-time error, not a lesson.
+    """
+    if not rel.endswith(".py"):
+        return
+    stem = Path(rel).stem
+    if stem in sys.stdlib_module_names or stem in {"__init__", "__main__"}:
+        raise RoutineError(
+            f"{rel}: a routine script must not be named after a stdlib module "
+            f"({stem!r}) — the script directory is first on sys.path and the "
+            "import inside it would load the script instead"
+        )
+
+
+def _parse_mode(raw: Any, target: Path) -> int:
+    """File modes arrive as 0o755, 493, "755", "0755" or "0o755" — all mean the same thing.
+
+    `int("755")` is 755 decimal, i.e. 0o1363, which made an entrypoint non-readable
+    ("/bin/bash: run.sh: Permission denied") and left the routine stuck in draft. Octal
+    strings are the natural way to write a mode, so they must work.
+    """
+    if raw is None or raw == "":
+        return 0o755
+    try:
+        if isinstance(raw, int):
+            # A bare 755 is a decimal literal nobody means; treat 3-4 digit ints as octal.
+            return int(str(raw), 8) if 0 <= raw <= 0o7777 and raw >= 100 else raw
+        text = str(raw).strip().lower()
+        if text.startswith("0o"):
+            text = text[2:]
+        return int(text, 8)
+    except (TypeError, ValueError):
+        raise RoutineError(f"{target.name}: mode {raw!r} is not a file mode (use 0o755 or \"755\")")
+
+
 def write_files(group: str, files: list[dict], entrypoint: str, scope: str = "global") -> list[dict]:
     """Write a routine's scripts under its group directory and return their digests."""
     if not isinstance(files, list) or not files:
@@ -205,6 +263,7 @@ def write_files(group: str, files: list[dict], entrypoint: str, scope: str = "gl
         if not isinstance(spec, dict):
             raise RoutineError("each file must be an object {path, content, mode?}")
         rel = util.check_rel_path(spec.get("path"))
+        _check_stdlib_shadow(rel)
         if rel in seen:
             raise RoutineError(f"duplicate file path in one routine: {rel}")
         seen.add(rel)
@@ -216,7 +275,7 @@ def write_files(group: str, files: list[dict], entrypoint: str, scope: str = "gl
             raise RoutineError(f"{rel}: resolves outside the group directory")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        mode = int(spec.get("mode") or 0o755)
+        mode = _parse_mode(spec.get("mode"), target)
         target.chmod(mode)
         written.append({"path": rel, "sha256": hashlib.sha256(content.encode()).hexdigest(), "bytes": len(content.encode())})
     if entrypoint not in seen:
@@ -239,6 +298,7 @@ def delete_group(group: str, reason: str, scope: str = "global") -> dict:
                        "action": "delete_group", "scope": scope, "agent": util.agent_name()})
     if scope == "global":
         mark_pending()
+    log_event("delete_group", group, "*", scope, reason=reason)
     return {"group": group, "scope": scope, "status": STATUS_DELETED, "reason": reason}
 
 
@@ -287,6 +347,7 @@ def stats() -> dict:
     failures = 0
     per_routine: dict[str, dict] = {}
     per_agent: dict[str, dict] = {}
+    events: dict[str, int] = {}
     for path in _ledger_paths():
         if not path.exists():
             continue
@@ -301,10 +362,19 @@ def stats() -> dict:
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                # The ledger carries mutations as well as executions. Only executions are
+                # calls: counting a register as a call inflates the failure rate and puts
+                # routines with zero runtime at the top of "slowest".
+                event = str(row.get("event") or "run")
+                key = f"{row.get('group')}__{row.get('name')}"
+                if event != "run":
+                    events[event] = events.get(event, 0) + 1
+                    entry = per_routine.setdefault(key, {"calls": 0, "failures": 0, "total_ms": 0, "max_ms": 0})
+                    entry[event] = int(entry.get(event) or 0) + 1
+                    continue
                 calls += 1
                 failed = bool(row.get("exit_code"))
                 failures += 1 if failed else 0
-                key = f"{row.get('group')}__{row.get('name')}"
                 entry = per_routine.setdefault(key, {"calls": 0, "failures": 0, "total_ms": 0, "max_ms": 0})
                 entry["calls"] += 1
                 entry["failures"] += 1 if failed else 0
@@ -323,6 +393,7 @@ def stats() -> dict:
     )[:10]
     return {
         "calls": calls,
+        "events": events,
         "failures": failures,
         "failure_rate": round(failures / calls, 4) if calls else 0.0,
         "slowest": slowest,

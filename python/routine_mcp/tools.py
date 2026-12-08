@@ -41,12 +41,13 @@ STATIC_TOOLS: list[dict] = [
     },
     {
         "name": "register_routine",
-        "description": "Crystallize a verified multi-step script into a permanent routine. Writes the scripts and a typed manifest under the routine directory, runs the optional verify_args smoke test, and does NOT change the advertised tool list until the next compaction.",
+        "description": "Crystallize a verified multi-step script into a permanent routine. Writes the scripts and a typed manifest under the routine directory, runs the optional verify_args smoke test, and does NOT change the advertised tool list until the next compaction. Pass scope=global for anything every agent should run; the default is private, which only the calling agent can see or run. A bash routine runs under /bin/bash -e -o pipefail, so a pipeline whose grep legitimately matches nothing exits 1 and aborts the script; and a python entrypoint must never be named after a stdlib module it imports (json.py, os.py), because the script directory comes first on sys.path.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "group": {"type": "string"},
                 "name": {"type": "string"},
+                "scope": {"type": "string", "enum": ["private", "global"], "description": "private (default) is this agent only; global is the shared arsenal every agent sees and runs"},
                 "description": {"type": "string", "description": "20-100 words: what it does and when to reach for it"},
                 "runtime": {"type": "string", "enum": ["bash", "python3", "node"]},
                 "files": {
@@ -78,6 +79,7 @@ STATIC_TOOLS: list[dict] = [
             "properties": {
                 "group": {"type": "string"},
                 "name": {"type": "string"},
+                "scope": {"type": "string", "enum": ["private", "global"], "description": "which copy to change; private is looked up first, global second"},
                 "description": {"type": "string"},
                 "runtime": {"type": "string", "enum": ["bash", "python3", "node"]},
                 "files": {"type": "array", "items": {"type": "object"}},
@@ -431,6 +433,12 @@ def _register(args: dict) -> dict:
     check = _verify(man, args.get("verify_args") if "verify_args" in args else None)
     man["status"] = registry.STATUS_ACTIVE if check.get("verified") else registry.STATUS_DRAFT
     registry.save_manifest(man)
+    registry.log_event(
+        "register", group, name, scope,
+        version=1, status=man["status"], runtime=man["runtime"],
+        entrypoint=man["entrypoint"], files=[f["path"] for f in files],
+        verified=bool(check.get("verified")), description=description,
+    )
     out = {
         "group": group,
         "name": name,
@@ -477,6 +485,12 @@ def _update(args: dict) -> dict:
     check = _verify(man, args.get("verify_args") if "verify_args" in args else None)
     man["status"] = registry.STATUS_ACTIVE if check.get("verified") else registry.STATUS_DRAFT
     registry.save_manifest(man)
+    registry.log_event(
+        "update", group, name, scope,
+        version=man["version"], status=man["status"], reason=args["reason"],
+        entrypoint=man["entrypoint"], files=[f["path"] for f in (man.get("files") or [])],
+        verified=bool(check.get("verified")), description=man.get("description"),
+    )
     return {"group": group, "name": name, "scope": scope, "version": man["version"], "status": man["status"], "verify": check, "reason": args["reason"]}
 
 
@@ -493,6 +507,10 @@ def _delete_routine(args: dict) -> dict:
     registry.save_manifest(man)
     if scope == "global":
         registry.mark_pending()
+    registry.log_event(
+        "delete", group, name, scope,
+        version=man.get("version", 1), reason=args["reason"],
+    )
     return {"group": group, "name": name, "scope": scope, "status": registry.STATUS_DELETED, "reason": args["reason"]}
 
 
