@@ -93,6 +93,7 @@ def _finish(group: str, name: str, started: float, code: int, out: str, err: str
     registry.write_ledger(
         {
             "ts": util.now_iso(),
+            "event": "run",
             "group": group,
             "name": name,
             "exit_code": code,
