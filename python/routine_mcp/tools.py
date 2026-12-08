@@ -12,8 +12,10 @@ compaction while every call to it answers "title deleted".
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import traceback
+from pathlib import Path
 from typing import Any
 
 from . import executor, registry, util
@@ -234,7 +236,7 @@ def _require(args: dict, *keys: str) -> None:
         raise RoutineError(f"missing required argument(s): {', '.join(missing)}")
 
 
-def call_tool(name: str, args: dict) -> Any:
+def _dispatch(name: str, args: dict) -> Any:
     args = args or {}
     if name.startswith(TITLE_PREFIX):
         group = name[len(TITLE_PREFIX):]
@@ -344,6 +346,35 @@ def call_tool(name: str, args: dict) -> Any:
     if name == "sync_compactor":
         return registry.sync(bool(args.get("force")))
     raise RoutineError(f"unknown tool: {name}")
+
+
+# Every mutation is mirrored into personal-routine-monorepo (owner, 2026-12-08).
+# The spawn is detached and fail-soft: a push problem must never break a routine.
+SYNC_TOOLS = frozenset({"register_routine", "update_routine", "delete_routine", "delete_group"})
+
+
+def _sync_repo() -> None:
+    script = Path.home() / ".local" / "bin" / "routine-sync"
+    if not script.exists():
+        return
+    try:
+        subprocess.Popen(
+            [str(script)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+def call_tool(name: str, args: dict) -> Any:
+    result = _dispatch(name, args)
+    if name in SYNC_TOOLS:
+        _sync_repo()
+    return result
 
 
 def _run(man: dict, args: dict) -> dict:

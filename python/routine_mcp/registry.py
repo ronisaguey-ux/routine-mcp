@@ -154,6 +154,11 @@ def load_manifest(group: str, name: str, scope: str = "auto") -> dict:
     else:
         order = [scope]
     for s in order:
+        # A tombstoned routine must not shadow the other scope: deleting a private
+        # copy has to fall through to the shared one, or a dead private routine
+        # keeps answering (or refusing) forever.
+        if is_deleted(group, s):
+            continue
         man = util.read_json(manifest_path(group, name, s), None)
         if isinstance(man, dict):
             man.setdefault("scope", s)
