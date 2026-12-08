@@ -22,40 +22,65 @@ class RoutineError(Exception):
     """A refusal with a message the caller can act on."""
 
 
+SCOPES = ("global", "private")
+
+
 def root_dir() -> Path:
     return Path(os.environ.get("ROUTINE_MCP_DIR") or (Path.home() / ".config" / "routine-mcp"))
 
 
-def groups_dir() -> Path:
-    return root_dir() / "groups"
+def agent_name() -> str:
+    """Who is calling. Private routines live under agents/<this>/ and nobody else sees them."""
+    raw = os.environ.get("ROUTINE_AGENT") or os.environ.get("AGENT_NAME")
+    if not raw:
+        raw = Path(os.environ.get("AGENT_DIR") or os.getcwd()).name
+    clean = re.sub(r"[^a-z0-9_-]+", "-", str(raw).lower()).strip("-")
+    clean = re.sub(r"[-_](agent|assistant|ws|workspace)$", "", clean).strip("-") or "agent"
+    if not SLUG_RE.match(clean):
+        clean = ("a" + clean)[:63]
+    return clean
 
 
-def history_dir() -> Path:
-    return root_dir() / "history"
+def scope_root(scope: str = "global") -> Path:
+    """global = shared arsenal; private = this agent's own, invisible to the rest."""
+    if scope in (None, "", "global", "shared"):
+        return root_dir()
+    if scope == "private":
+        return root_dir() / "agents" / agent_name()
+    raise RoutineError(f"scope must be 'global' or 'private': got {scope!r}")
 
 
-def blobs_dir() -> Path:
-    return root_dir() / "blobs"
+def groups_dir(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "groups"
 
 
-def jobs_dir() -> Path:
-    return root_dir() / "jobs"
+def history_dir(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "history"
 
 
-def registry_path() -> Path:
-    return root_dir() / "registry.json"
+def blobs_dir(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "blobs"
 
 
-def ledger_path() -> Path:
-    return root_dir() / "ledger.jsonl"
+def jobs_dir(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "jobs"
+
+
+def registry_path(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "registry.json"
+
+
+def ledger_path(root: Path | None = None) -> Path:
+    return (root or root_dir()) / "ledger.jsonl"
 
 
 def sync_trigger() -> Path:
     return root_dir() / "sync.trigger"
 
 
-def ensure_dirs() -> None:
-    for d in (root_dir(), groups_dir(), history_dir(), blobs_dir(), jobs_dir()):
+def ensure_dirs(root: Path | None = None) -> None:
+    base = root or root_dir()
+    for d in (base, groups_dir(base), history_dir(base), blobs_dir(base), jobs_dir(base)):
         d.mkdir(parents=True, exist_ok=True)
 
 
