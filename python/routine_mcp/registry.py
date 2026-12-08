@@ -23,6 +23,10 @@ STATUS_DELETED = "deleted"
 
 # ── registry (the frozen snapshot) ───────────────────────────────────────────
 
+def _root(scope: str = "global") -> Path:
+    return util.scope_root(scope)
+
+
 def load_registry() -> dict:
     util.ensure_dirs()
     reg = util.read_json(
@@ -55,64 +59,77 @@ def mark_pending() -> None:
 
 # ── groups ───────────────────────────────────────────────────────────────────
 
-def group_path(group: str) -> Path:
-    return util.groups_dir() / group
+def group_path(group: str, scope: str = "global") -> Path:
+    return util.groups_dir(_root(scope)) / group
 
 
-def tombstone_path(group: str) -> Path:
-    return group_path(group) / ".deleted.json"
+def tombstone_path(group: str, scope: str = "global") -> Path:
+    return group_path(group, scope) / ".deleted.json"
 
 
-def is_deleted(group: str) -> bool:
-    return tombstone_path(group).exists()
+def is_deleted(group: str, scope: str = "global") -> bool:
+    return tombstone_path(group, scope).exists()
 
 
-def live_groups() -> list[str]:
+def deleted_in_any_scope(group: str) -> bool:
+    return is_deleted(group, "global") or is_deleted(group, "private")
+
+
+def live_groups(scope: str = "global") -> list[str]:
     """Groups that exist on disk and have not been deleted (superset of frozen)."""
-    if not util.groups_dir().exists():
+    gd = util.groups_dir(_root(scope))
+    if not gd.exists():
         return []
     out = []
-    for p in sorted(util.groups_dir().iterdir()):
+    for p in sorted(gd.iterdir()):
         if p.is_dir() and any(p.glob("*.json")) and not (p / ".deleted.json").exists():
             out.append(p.name)
     return out
 
 
-def deleted_groups() -> list[str]:
-    if not util.groups_dir().exists():
+def deleted_groups(scope: str = "global") -> list[str]:
+    gd = util.groups_dir(_root(scope))
+    if not gd.exists():
         return []
-    return [p.name for p in sorted(util.groups_dir().iterdir()) if p.is_dir() and (p / ".deleted.json").exists()]
+    return [p.name for p in sorted(gd.iterdir()) if p.is_dir() and (p / ".deleted.json").exists()]
 
 
-def all_titles_on_disk() -> list[str]:
-    return sorted(set(live_groups()) | set(deleted_groups()))
+def all_titles_on_disk(scope: str = "global") -> list[str]:
+    return sorted(set(live_groups(scope)) | set(deleted_groups(scope)))
+
+
+def scopes_with_group(group: str) -> list[str]:
+    """Which scopes actually hold this group — private first so it shadows global."""
+    return [s for s in ("private", "global") if group_path(group, s).is_dir()]
 
 
 def extra_titles() -> list[dict]:
     """Titles that exist but are NOT in the frozen snapshot yet (pre-compaction)."""
     frozen = set(frozen_groups())
     out = []
-    for group in all_titles_on_disk():
-        if group in frozen:
-            continue
-        out.append(
-            {
-                "group": group,
-                "deleted": is_deleted(group),
-                "routines": len(list_routines(group, include_deleted=False)),
-            }
-        )
+    for scope in ("private", "global"):
+        for group in all_titles_on_disk(scope):
+            if scope == "global" and group in frozen:
+                continue
+            out.append(
+                {
+                    "group": group,
+                    "scope": scope,
+                    "deleted": is_deleted(group, scope),
+                    "routines": len(list_routines(group, include_deleted=False, scope=scope)),
+                }
+            )
     return out
 
 
 # ── routines ─────────────────────────────────────────────────────────────────
 
-def manifest_path(group: str, name: str) -> Path:
-    return group_path(group) / f"{name}.json"
+def manifest_path(group: str, name: str, scope: str = "global") -> Path:
+    return group_path(group, scope) / f"{name}.json"
 
 
-def list_routines(group: str, include_deleted: bool = False) -> list[dict]:
-    d = group_path(group)
+def list_routines(group: str, include_deleted: bool = False, scope: str = "global") -> list[dict]:
+    d = group_path(group, scope)
     if not d.is_dir():
         return []
     out = []
@@ -128,37 +145,55 @@ def list_routines(group: str, include_deleted: bool = False) -> list[dict]:
     return out
 
 
-def load_manifest(group: str, name: str) -> dict:
-    man = util.read_json(manifest_path(group, name), None)
-    if not isinstance(man, dict):
-        raise RoutineError(f"no such routine: {group}/{name}")
-    return man
+def load_manifest(group: str, name: str, scope: str = "auto") -> dict:
+    """Look up a routine: private first (it shadows global), then the shared arsenal."""
+    if scope == "auto":
+        order = ["private", "global"]
+    elif scope == "both":
+        order = ["private", "global"]
+    else:
+        order = [scope]
+    for s in order:
+        man = util.read_json(manifest_path(group, name, s), None)
+        if isinstance(man, dict):
+            man.setdefault("scope", s)
+            return man
+    raise RoutineError(f"no such routine: {group}/{name} (scope: {scope})")
 
 
 def save_manifest(man: dict) -> None:
     man["updated_at"] = util.now_iso()
-    util.write_json(manifest_path(man["group"], man["name"]), man)
+    man.setdefault("scope", "global")
+    util.write_json(manifest_path(man["group"], man["name"], man["scope"]), man)
+
+
+def write_ledger(row: dict, scope: str = "global") -> None:
+    row.setdefault("agent", util.agent_name())
+    row.setdefault("scope", scope)
+    util.append_jsonl(util.ledger_path(_root(scope)), row)
 
 
 def archive(man: dict, reason: str) -> Path:
     """Every update keeps the previous version: a working tool is never overwritten silently."""
-    util.ensure_dirs()
-    dest = util.history_dir() / f"{man['group']}__{man['name']}.v{man.get('version', 1)}.{util.now_iso().replace(':', '')}.bak"
-    src = group_path(man["group"])
+    scope = man.get("scope", "global")
+    util.ensure_dirs(_root(scope))
+    dest = util.history_dir(_root(scope)) / f"{man['group']}__{man['name']}.v{man.get('version', 1)}.{util.now_iso().replace(':', '')}.bak"
+    src = group_path(man["group"], scope)
     if src.is_dir():
         shutil.copytree(src, dest, dirs_exist_ok=True)
     util.append_jsonl(
-        util.history_dir() / "reasons.jsonl",
-        {"group": man["group"], "name": man["name"], "version": man.get("version", 1), "reason": reason, "at": util.now_iso()},
+        util.history_dir(_root(scope)) / "reasons.jsonl",
+        {"group": man["group"], "name": man["name"], "version": man.get("version", 1), "reason": reason,
+         "at": util.now_iso(), "scope": scope, "agent": util.agent_name()},
     )
     return dest
 
 
-def write_files(group: str, files: list[dict], entrypoint: str) -> list[dict]:
+def write_files(group: str, files: list[dict], entrypoint: str, scope: str = "global") -> list[dict]:
     """Write a routine's scripts under its group directory and return their digests."""
     if not isinstance(files, list) or not files:
         raise RoutineError("files must be a non-empty list of {path, content, mode?}")
-    base = group_path(group).resolve()
+    base = group_path(group, scope).resolve()
     written = []
     seen = set()
     for spec in files:
@@ -184,18 +219,22 @@ def write_files(group: str, files: list[dict], entrypoint: str) -> list[dict]:
     return written
 
 
-def delete_group(group: str, reason: str) -> dict:
+def delete_group(group: str, reason: str, scope: str = "global") -> dict:
     """A deleted title keeps being advertised until compaction, and answers 'title deleted'."""
     util.check_slug(group, "group")
-    if not group_path(group).is_dir():
-        raise RoutineError(f"no such group: {group}")
+    if not group_path(group, scope).is_dir():
+        raise RoutineError(f"no such group: {group} (scope: {scope})")
     util.write_json(
-        tombstone_path(group),
-        {"group": group, "reason": reason, "deleted_at": util.now_iso(), "visible_until_compaction": True},
+        tombstone_path(group, scope),
+        {"group": group, "reason": reason, "deleted_at": util.now_iso(), "visible_until_compaction": True,
+         "scope": scope},
     )
-    util.append_jsonl(util.history_dir() / "reasons.jsonl", {"group": group, "name": "*", "reason": reason, "at": util.now_iso(), "action": "delete_group"})
-    mark_pending()
-    return {"group": group, "status": STATUS_DELETED, "reason": reason}
+    util.append_jsonl(util.history_dir(_root(scope)) / "reasons.jsonl",
+                      {"group": group, "name": "*", "reason": reason, "at": util.now_iso(),
+                       "action": "delete_group", "scope": scope, "agent": util.agent_name()})
+    if scope == "global":
+        mark_pending()
+    return {"group": group, "scope": scope, "status": STATUS_DELETED, "reason": reason}
 
 
 # ── sync (the only place a title becomes visible) ────────────────────────────
@@ -229,12 +268,23 @@ def sync(force: bool = False) -> dict:
     }
 
 
+def _ledger_paths() -> list[Path]:
+    """Global ledger plus every agent's private ledger: the audit reads all of them."""
+    out = [util.ledger_path()]
+    agents = util.root_dir() / "agents"
+    if agents.is_dir():
+        out += sorted(agents.glob("*/ledger.jsonl"))
+    return out
+
+
 def stats() -> dict:
     calls = 0
     failures = 0
     per_routine: dict[str, dict] = {}
-    path = util.ledger_path()
-    if path.exists():
+    per_agent: dict[str, dict] = {}
+    for path in _ledger_paths():
+        if not path.exists():
+            continue
         import json
 
         with open(path, "r", encoding="utf-8") as fh:
@@ -256,6 +306,11 @@ def stats() -> dict:
                 ms = int(row.get("duration_ms") or 0)
                 entry["total_ms"] += ms
                 entry["max_ms"] = max(entry["max_ms"], ms)
+                agent = str(row.get("agent") or "shared")
+                a = per_agent.setdefault(agent, {"calls": 0, "failures": 0, "last": ""})
+                a["calls"] += 1
+                a["failures"] += 1 if failed else 0
+                a["last"] = max(a["last"], str(row.get("ts") or ""))
     slowest = sorted(
         ({"routine": k, "avg_ms": v["total_ms"] // max(1, v["calls"]), "max_ms": v["max_ms"], "calls": v["calls"]} for k, v in per_routine.items()),
         key=lambda r: r["avg_ms"],
@@ -267,5 +322,7 @@ def stats() -> dict:
         "failure_rate": round(failures / calls, 4) if calls else 0.0,
         "slowest": slowest,
         "routines": per_routine,
+        "agents": per_agent,
         "groups": {g: len(list_routines(g)) for g in live_groups()},
+        "private_groups": {f"{util.agent_name()}/{g}": len(list_routines(g, scope="private")) for g in live_groups("private")},
     }
