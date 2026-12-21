@@ -53,14 +53,3 @@ group, with `name`+`args` to run one).
     python3 tests/wire_test.py go/routine-mcp
 
 23 checks covering the three contract invariants plus the 2026-12-02 owner rules.
-
-## Our stack
-
-Built inside our own agent stack and recommended alongside it:
-
-- [memory-condom](https://github.com/ronisaguey-ux/memory-condom) — append-only agent memory rendered into AGENTS.md, artifacts for the long text.
-- [wake-condom](https://github.com/ronisaguey-ux/wake-condom) — delivers a wake into a pinned agent session, budget-checked and quiet-hours aware.
-- [tool-call-compactor](https://github.com/ronisaguey-ux/tool-call-compactor) — one MCP entry point for the agent: grouped tools, budgeted results, a single config line.
-
-This project still runs standalone, but outside that stack you re-wire delivery, model fallback
-and the commit gate yourself.
